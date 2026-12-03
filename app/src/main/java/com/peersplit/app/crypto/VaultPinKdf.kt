@@ -37,22 +37,27 @@ object VaultPinKdf {
      * 3. legacy: Plain unsalted SHA-256
      */
     fun verifyPin(pin: String, storedHash: String?): Boolean {
-        if (storedHash.isNullOrBlank()) return true
+        if (storedHash.isNullOrBlank()) return false
         val cleanPin = pin.trim()
 
         if (storedHash.startsWith("v2$")) {
             val parts = storedHash.split('$')
-            if (parts.size == 3) {
-                return try {
-                    val salt = Base64.decode(parts[1], Base64.NO_WRAP)
-                    val expectedHash = Base64.decode(parts[2], Base64.NO_WRAP)
-                    val spec = PBEKeySpec(cleanPin.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
-                    val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                    val computedHash = factory.generateSecret(spec).encoded
-                    MessageDigest.isEqual(expectedHash, computedHash)
-                } catch (e: Exception) {
-                    false
-                }
+            if (parts.size != 3) return false
+            val spec = try {
+                val salt = Base64.decode(parts[1], Base64.NO_WRAP)
+                PBEKeySpec(cleanPin.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
+            } catch (_: Exception) {
+                return false
+            }
+            return try {
+                val expectedHash = Base64.decode(parts[2], Base64.NO_WRAP)
+                val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                val computedHash = factory.generateSecret(spec).encoded
+                MessageDigest.isEqual(expectedHash, computedHash)
+            } catch (_: Exception) {
+                false
+            } finally {
+                spec.clearPassword()
             }
         }
 

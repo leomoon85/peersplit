@@ -5,6 +5,8 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,24 +49,27 @@ class NostrClient(
         }
     }
 
-    private var webSocket: WebSocket? = null
+    private val socketLock = Any()
+    @Volatile private var webSocket: WebSocket? = null
     @Volatile private var isConnected = false
+    @Volatile private var isShutDown = false
+    private var reconnectJob: Job? = null
     private val _isConnectedFlow = MutableStateFlow(false)
     val isConnectedFlow: StateFlow<Boolean> = _isConnectedFlow.asStateFlow()
 
     fun isConnected(): Boolean = _isConnectedFlow.value
 
-    private val scope = CoroutineScope(Dispatchers.IO + Job())
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Map of subscriptionId to raw JSON REQ message
     private val activeSubscriptions = Collections.synchronizedMap(mutableMapOf<String, String>())
     // Bounded queue of pending events to send once connection is established
     private val pendingEvents = Collections.synchronizedList(mutableListOf<NostrEvent>())
 
-    private val _eventsFlow = MutableSharedFlow<NostrEvent>(replay = 0, extraBufferCapacity = 64)
+    private val _eventsFlow = MutableSharedFlow<NostrEvent>(replay = 0, extraBufferCapacity = 256)
     val eventsFlow: SharedFlow<NostrEvent> = _eventsFlow.asSharedFlow()
 
-    private val _acksFlow = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 64)
+    private val _acksFlow = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 256)
     val acksFlow: SharedFlow<String> = _acksFlow.asSharedFlow()
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -81,62 +86,86 @@ class NostrClient(
     }
 
     fun connect() {
-        if (webSocket != null) return
+        synchronized(socketLock) {
+            if (isShutDown || webSocket != null) return
+            reconnectJob?.cancel()
+            reconnectJob = null
 
-        val request = Request.Builder().url(relayUrl).build()
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "Connected to relay: $relayUrl")
-                isConnected = true
-                _isConnectedFlow.value = true
+            val request = Request.Builder().url(relayUrl).build()
+            webSocket = client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (isShutDown) {
+                        webSocket.close(1000, "Client shut down")
+                        return
+                    }
+                    Log.d(TAG, "Connected to relay: $relayUrl")
+                    isConnected = true
+                    _isConnectedFlow.value = true
 
-                // Re-send all active subscriptions to the relay
-                synchronized(activeSubscriptions) {
-                    for ((subId, reqMsg) in activeSubscriptions) {
-                        webSocket.send(reqMsg)
-                        Log.d(TAG, "Sent subscription $subId to $relayUrl")
+                    // Re-send all active subscriptions to the relay
+                    synchronized(activeSubscriptions) {
+                        for ((subId, reqMsg) in activeSubscriptions) {
+                            webSocket.send(reqMsg)
+                            Log.d(TAG, "Sent subscription $subId to $relayUrl")
+                        }
+                    }
+
+                    // Flush pending outgoing events
+                    synchronized(pendingEvents) {
+                        val iterator = pendingEvents.iterator()
+                        while (iterator.hasNext()) {
+                            val event = iterator.next()
+                            val eventJson = json.encodeToString(NostrEvent.serializer(), event)
+                            webSocket.send("[\"EVENT\",$eventJson]")
+                            Log.d(TAG, "Flushed queued event ${event.id.take(8)} to $relayUrl")
+                            iterator.remove()
+                        }
                     }
                 }
 
-                // Flush pending outgoing events
-                synchronized(pendingEvents) {
-                    val iterator = pendingEvents.iterator()
-                    while (iterator.hasNext()) {
-                        val event = iterator.next()
-                        val eventJson = json.encodeToString(NostrEvent.serializer(), event)
-                        webSocket.send("[\"EVENT\",$eventJson]")
-                        Log.d(TAG, "Flushed queued event ${event.id.take(8)} to $relayUrl")
-                        iterator.remove()
-                    }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    handleMessage(text)
                 }
-            }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleMessage(text)
-            }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    Log.w(TAG, "Relay failure on $relayUrl: ${t.message}")
+                    synchronized(socketLock) {
+                        if (this@NostrClient.webSocket === webSocket) {
+                            this@NostrClient.webSocket = null
+                        }
+                        isConnected = false
+                        _isConnectedFlow.value = false
+                    }
+                    if (!isShutDown) reconnect()
+                }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "Relay failure on $relayUrl: ${t.message}")
-                isConnected = false
-                _isConnectedFlow.value = false
-                reconnect()
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.d(TAG, "Relay closed: $relayUrl ($reason)")
-                isConnected = false
-                _isConnectedFlow.value = false
-                reconnect()
-            }
-        })
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    Log.d(TAG, "Relay closed: $relayUrl ($reason)")
+                    synchronized(socketLock) {
+                        if (this@NostrClient.webSocket === webSocket) {
+                            this@NostrClient.webSocket = null
+                        }
+                        isConnected = false
+                        _isConnectedFlow.value = false
+                    }
+                    if (!isShutDown) reconnect()
+                }
+            })
+        }
     }
 
     private fun reconnect() {
-        webSocket = null
-        scope.launch {
-            delay(4000)
-            Log.d(TAG, "Attempting reconnect to $relayUrl")
-            connect()
+        synchronized(socketLock) {
+            if (isShutDown) return
+            webSocket = null
+            if (reconnectJob?.isActive == true) return
+            reconnectJob = scope.launch {
+                delay(4000)
+                if (!isShutDown) {
+                    Log.d(TAG, "Attempting reconnect to $relayUrl")
+                    connect()
+                }
+            }
         }
     }
 
@@ -155,8 +184,8 @@ class NostrClient(
                             val eventElement = element[2]
                             val event = json.decodeFromJsonElement(NostrEvent.serializer(), eventElement)
                             Log.d(TAG, "Received EVENT ${event.id.take(8)} from $relayUrl")
-                            scope.launch {
-                                _eventsFlow.emit(event)
+                            if (!_eventsFlow.tryEmit(event)) {
+                                scope.launch { _eventsFlow.emit(event) }
                             }
                         }
                     }
@@ -166,8 +195,8 @@ class NostrClient(
                         val msg = element.getOrNull(3)?.jsonPrimitive?.content
                         Log.d(TAG, "Relay $relayUrl OK for ${eventId?.take(8)}: accepted=$accepted msg=$msg")
                         if (!eventId.isNullOrBlank() && accepted.equals("true", ignoreCase = true)) {
-                            scope.launch {
-                                _acksFlow.emit(eventId)
+                            if (!_acksFlow.tryEmit(eventId)) {
+                                scope.launch { _acksFlow.emit(eventId) }
                             }
                         }
                     }
@@ -191,15 +220,18 @@ class NostrClient(
      * Persists subscription so it will automatically be sent whenever the socket opens/reconnects.
      */
     fun subscribeGroup(groupId: String, subscriptionId: String = "sub_$groupId") {
-        // Nostr REQ format with dual #g and #t filters for maximum relay compatibility
-        val reqMsg = "[\"REQ\",\"$subscriptionId\",{\"#g\":[\"$groupId\"],\"kinds\":[${NostrEvent.KIND_PEERSPLIT_BLOCK}]},{\"#t\":[\"peersplit_$groupId\"],\"kinds\":[${NostrEvent.KIND_PEERSPLIT_BLOCK}]}]"
+        // Use standard NIP-01 #t hashtag filter; all PeerSplit events include ["t", "peersplit_<groupId>"]
+        // and some relays reject REQ filters with non-standard single-letter tags like #g.
+        val reqMsg = "[\"REQ\",\"$subscriptionId\",{\"#t\":[\"peersplit_$groupId\"],\"kinds\":[${NostrEvent.KIND_PEERSPLIT_BLOCK}]}]"
         activeSubscriptions[subscriptionId] = reqMsg
 
-        if (isConnected && webSocket != null) {
-            webSocket?.send("[\"CLOSE\",\"$subscriptionId\"]")
-            val sent = webSocket?.send(reqMsg) ?: false
+        val ws = webSocket
+        if (isConnected && ws != null) {
+            ws.send("[\"CLOSE\",\"$subscriptionId\"]")
+            val sent = ws.send(reqMsg)
             if (!sent) {
                 isConnected = false
+                _isConnectedFlow.value = false
                 reconnect()
             } else {
                 Log.d(TAG, "Directly sent subscription $subscriptionId to $relayUrl")
@@ -211,16 +243,18 @@ class NostrClient(
 
     /**
      * Publishes a signed NostrEvent to the relay.
-     * If not connected yet, queues the event to send immediately on connection.
+     * Returns true only when handed to an open WebSocket; returns false if queued offline.
      */
     fun publishEvent(event: NostrEvent): Boolean {
-        if (isConnected && webSocket != null) {
+        val ws = webSocket
+        if (isConnected && ws != null) {
             val eventJson = json.encodeToString(NostrEvent.serializer(), event)
             val msg = "[\"EVENT\",$eventJson]"
-            val sent = webSocket?.send(msg) ?: false
+            val sent = ws.send(msg)
             if (!sent) {
                 enqueuePendingEvent(event)
                 isConnected = false
+                _isConnectedFlow.value = false
                 reconnect()
             } else {
                 Log.d(TAG, "Published event ${event.id.take(8)} to $relayUrl (sent=$sent)")
@@ -231,14 +265,20 @@ class NostrClient(
             enqueuePendingEvent(event)
             connect()
             Log.d(TAG, "Queued event ${event.id.take(8)} for $relayUrl (waiting for connection)")
-            return true
+            return false
         }
     }
 
     fun disconnect() {
-        webSocket?.close(1000, "Normal Closure")
-        webSocket = null
-        isConnected = false
-        _isConnectedFlow.value = false
+        synchronized(socketLock) {
+            isShutDown = true
+            reconnectJob?.cancel()
+            reconnectJob = null
+            webSocket?.close(1000, "Normal Closure")
+            webSocket = null
+            isConnected = false
+            _isConnectedFlow.value = false
+        }
+        scope.cancel()
     }
 }

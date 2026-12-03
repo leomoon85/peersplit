@@ -23,6 +23,8 @@ import com.peersplit.app.network.nostr.RelayPool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -85,7 +87,9 @@ class P2PSyncManager(
         private const val PENDING_STATE_FILE = "pending_sync_events.json"
     }
 
-    private val scope = CoroutineScope(Dispatchers.IO + Job())
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val initialized = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pendingStateFileLock = Any()
     private val json = Json { ignoreUnknownKeys = true }
     private val pendingBlocks = Collections.synchronizedMap(mutableMapOf<String, MutableList<Block>>())
     private val earlyEvents = Collections.synchronizedMap(
@@ -110,7 +114,7 @@ class P2PSyncManager(
     val isOnline: kotlinx.coroutines.flow.StateFlow<Boolean> get() = relayPool.isConnected
     val isRelayConnected: Boolean get() = relayPool.isConnected()
 
-    private fun savePendingSyncState() {
+    private fun savePendingSyncState(): Unit = synchronized(pendingStateFileLock) {
         try {
             val keysMap = pendingKeysByTransition.mapValues { synchronized(it.value) { it.value.toList() } }
             val cipherList = pendingCiphertextByEpoch.flatMap { (k, events) ->
@@ -134,7 +138,7 @@ class P2PSyncManager(
         }
     }
 
-    private fun loadPendingSyncState() {
+    private fun loadPendingSyncState(): Unit = synchronized(pendingStateFileLock) {
         try {
             val file = java.io.File(context.filesDir, PENDING_STATE_FILE)
             if (!file.exists()) return
@@ -276,6 +280,7 @@ class P2PSyncManager(
     }
 
     fun initialize() {
+        if (!initialized.compareAndSet(false, true)) return
         loadPendingSyncState()
         relayPool.connectAll()
         try {
@@ -318,7 +323,7 @@ class P2PSyncManager(
 
         // Listen for relay OK acknowledgments to mark durable outbox blocks and operations as synced
         scope.launch {
-            relayPool.ackedEventIds.collect { eventId ->
+            relayPool.relayAcks.collect { (relayUrl, eventId) ->
                 // 1. Check V1 Block outbox
                 val blockHash = eventIdToBlockHash.remove(eventId)
                 if (!blockHash.isNullOrBlank()) {
@@ -330,13 +335,13 @@ class P2PSyncManager(
                 }
 
                 // 2. Check V2 Operation outbox
-                val opId = eventIdToOpId.remove(eventId) ?: database.outboxDao().getOutboxByEventIdSync(eventId)?.operationId
+                val opId = eventIdToOpId[eventId] ?: database.outboxDao().getOutboxByEventIdSync(eventId)?.operationId
                 if (!opId.isNullOrBlank()) {
                     try {
                         database.outboxDao().insertRelayDelivery(
                             com.peersplit.app.data.local.entity.RelayDeliveryEntity(
                                 operationId = opId,
-                                relayUrl = "nostr_pool",
+                                relayUrl = relayUrl,
                                 nostrEventId = eventId,
                                 accepted = true
                             )
@@ -347,7 +352,7 @@ class P2PSyncManager(
                             nextAttemptAtMillis = 0L,
                             status = com.peersplit.app.data.local.entity.OutboxOperationEntity.STATUS_ACKED_ALL
                         )
-                        Log.d(TAG, "Relay ACK verified for V2 operation $opId")
+                        Log.d(TAG, "Relay ACK verified from $relayUrl for V2 operation $opId")
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to process outbox ack for op $opId: ${e.message}")
                     }
@@ -369,6 +374,11 @@ class P2PSyncManager(
                 Log.e(TAG, "Error subscribing to groups: ${e.message}")
             }
         }
+    }
+
+    fun shutdown() {
+        relayPool.disconnectAll()
+        scope.cancel()
     }
 
     /**
@@ -404,25 +414,24 @@ class P2PSyncManager(
                     json.decodeFromString(NostrEvent.serializer(), outboxItem.signedEventJson)
                 } catch (_: Exception) { null } ?: continue
 
-                eventIdToOpId[outboxItem.nostrEventId] = outboxItem.operationId
-                val published = relayPool.broadcast(event)
-
-                val nextAttempt = if (published) {
-                    now + 60_000L // check back in 1 min if no ACK
-                } else {
-                    // Exponential backoff: 2s, 4s, 8s, 16s, up to 60s + jitter
-                    val backoffSecs = (2 shl (outboxItem.attemptCount.coerceAtMost(5))).toLong()
-                    val jitter = (0..2000).random()
-                    now + (backoffSecs * 1000L) + jitter
+                if (eventIdToOpId.size > 2048) {
+                    eventIdToOpId.clear()
                 }
+                eventIdToOpId[outboxItem.nostrEventId] = outboxItem.operationId
 
+                // Persist retry backoff before broadcasting so a fast relay OK ACK
+                // cannot be overwritten back to STATUS_ACKED_PARTIAL.
+                val backoffSecs = (2 shl (outboxItem.attemptCount.coerceAtMost(5))).toLong()
+                val jitter = (0..2000).random()
+                val nextAttempt = now + (backoffSecs * 1000L) + jitter
                 database.outboxDao().updateOutboxRetryState(
                     operationId = outboxItem.operationId,
                     attemptCount = outboxItem.attemptCount + 1,
                     nextAttemptAtMillis = nextAttempt,
-                    status = if (published) com.peersplit.app.data.local.entity.OutboxOperationEntity.STATUS_ACKED_PARTIAL
-                             else com.peersplit.app.data.local.entity.OutboxOperationEntity.STATUS_QUEUED
+                    status = com.peersplit.app.data.local.entity.OutboxOperationEntity.STATUS_QUEUED
                 )
+
+                relayPool.broadcast(event)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error in flushOutboxOperations: ${e.message}")
@@ -557,11 +566,10 @@ class P2PSyncManager(
         scope.launch {
             relayPool.connectAll()
             relayPool.subscribeGroup(groupId)
+            flushUnsyncedBlocks()
+            flushOutboxOperations()
             if (broadcastChain) {
-                broadcastGroupChain(groupId)
-            } else {
-                flushUnsyncedBlocks()
-                flushOutboxOperations()
+                broadcastGroupChainInternal(groupId)
             }
             drainPendingBlocks(groupId)
             reconcileV2Group(groupId)
@@ -580,15 +588,13 @@ class P2PSyncManager(
                 groups.forEach { group ->
                     relayPool.subscribeGroup(group.id)
                     if (broadcastChains) {
-                        broadcastGroupChain(group.id)
+                        broadcastGroupChainInternal(group.id)
                     }
                     drainPendingBlocks(group.id)
                     reconcileV2Group(group.id)
                 }
-                if (!broadcastChains) {
-                    flushUnsyncedBlocks()
-                    flushOutboxOperations()
-                }
+                flushUnsyncedBlocks()
+                flushOutboxOperations()
             } catch (e: Exception) {
                 Log.e(TAG, "Error in syncAllGroupsNow: ${e.message}")
             }
@@ -638,19 +644,45 @@ class P2PSyncManager(
     }
 
     /**
-     * Broadcasts all blocks in the local chain for a group so newly joined or reconnected peers catch up.
+     * Broadcasts all accepted V2 operations (or legacy V1 blocks if V2 is not active)
+     * in the local chain for a group so newly joined or reconnected peers catch up.
      */
     fun broadcastGroupChain(groupId: String) {
         scope.launch {
-            try {
-                val groupEntity = database.groupDao().getGroupByIdSync(groupId) ?: return@launch
+            broadcastGroupChainInternal(groupId)
+        }
+    }
+
+    private suspend fun broadcastGroupChainInternal(groupId: String) {
+        try {
+            val groupEntity = database.groupDao().getGroupByIdSync(groupId) ?: return
+            val acceptedOps = database.signedOperationDao().getAcceptedOperationsForGroupSync(groupId)
+            if (acceptedOps.isNotEmpty() || isV2GroupActive(groupId)) {
+                for (opEntity in acceptedOps) {
+                    try {
+                        val existingOutbox = database.outboxDao().getOutboxByOperationIdSync(opEntity.operationId)
+                        if (existingOutbox != null) {
+                            transmitOutboxOperation(existingOutbox)
+                        } else {
+                            val domainOp = com.peersplit.app.protocol.OperationEntityMapper.toDomain(opEntity)
+                            val outboxItem = buildOutboxOperation(domainOp, groupEntity.groupKeyBase64)
+                            val event = json.decodeFromString(NostrEvent.serializer(), outboxItem.signedEventJson)
+                            eventIdToOpId[event.id] = domainOp.operationId
+                            relayPool.broadcast(event)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Skipping V2 op ${opEntity.operationId.take(8)} during chain broadcast: ${e.message}")
+                    }
+                }
+                Log.d(TAG, "Broadcasted ${acceptedOps.size} V2 operations for group $groupId")
+            } else {
                 val blocks = database.blockDao().getBlocksForGroupSync(groupId)
                 blocks.forEach { entity ->
                     broadcastBlock(entity.toDomainBlock(), groupEntity.groupKeyBase64)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to broadcast group chain: ${e.message}")
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to broadcast group chain: ${e.message}")
         }
     }
 
@@ -688,10 +720,7 @@ class P2PSyncManager(
                 }
                 eventIdToBlockHash[event.id] = block.blockHash
 
-                val published = relayPool.broadcast(event)
-                if (published) {
-                    database.blockDao().markBlockSynced(block.blockHash)
-                }
+                relayPool.broadcast(event)
                 Log.d(TAG, "Broadcasted block #${block.index} (${block.blockType}) for group ${block.groupId}")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to broadcast block: ${e.message}", e)
@@ -713,8 +742,12 @@ class P2PSyncManager(
 
             // 2. Find groupId tag from either "g" or "t" ("peersplit_<groupId>")
             val groupId = event.tags.firstOrNull { it.size >= 2 && it[0] == "g" }?.get(1)
-                ?: event.tags.firstOrNull { it.size >= 2 && it[0] == "t" && it[1].startsWith("peersplit_") }
-                    ?.get(1)?.removePrefix("peersplit_")
+                ?: event.tags.firstOrNull {
+                    it.size >= 2 && it[0] == "t" &&
+                        it[1].startsWith("peersplit_") &&
+                        it[1] != "peersplit_v2" &&
+                        it[1] != "peersplit_key"
+                }?.get(1)?.removePrefix("peersplit_")
                 ?: return
 
             // 3. Look up group encryption key locally
@@ -761,7 +794,7 @@ class P2PSyncManager(
                 }
 
                 val epoch = envelope.epoch
-                val transitionOpId = envelope.transitionOperationId
+                val transitionOpId = envelope.transitionOperationId.trim().lowercase()
                 val transitionOpEntity = database.signedOperationDao().getOperationByIdSync(transitionOpId)
 
                 if (transitionOpEntity == null) {
@@ -871,8 +904,13 @@ class P2PSyncManager(
                         wireEnv.serializedOperationJson
                     )
 
-                    if (op.groupId != groupId) {
-                        Log.w(TAG, "Rejected incoming V2 op ${op.operationId}: groupId mismatch (${op.groupId} != $groupId)")
+                    if (op.groupId != groupId ||
+                        wireEnv.groupId != op.groupId ||
+                        wireEnv.operationId != op.operationId ||
+                        wireEnv.keyEpoch != op.keyEpoch ||
+                        op.keyEpoch != epochTag
+                    ) {
+                        Log.w(TAG, "Rejected incoming V2 op ${op.operationId}: envelope/tag metadata mismatch")
                         return
                     }
 
@@ -887,6 +925,22 @@ class P2PSyncManager(
                             )
                         )
                         return
+                    }
+
+                    if (database.signedOperationDao().getOperationByIdSync(op.operationId) == null) {
+                        val liveOutcome = com.peersplit.app.reconciliation.OperationAuthorization.isLiveAdmissionValid(op)
+                        if (!liveOutcome.isAuthorized) {
+                            Log.w(TAG, "Rejected incoming V2 op ${op.operationId}: ${liveOutcome.detail}")
+                            _syncFailuresFlow.tryEmit(
+                                SyncFailureEvent(
+                                    groupId = groupId,
+                                    operationId = op.operationId,
+                                    errorCode = liveOutcome.rejectionReason?.name ?: "INVALID_INVITATION",
+                                    errorMessage = liveOutcome.detail
+                                )
+                            )
+                            return
+                        }
                     }
 
                     val entity = com.peersplit.app.protocol.OperationEntityMapper.toEntity(op)

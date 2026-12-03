@@ -9,7 +9,6 @@ import com.peersplit.protocol.crypto.PureSha256
  */
 object OperationVerifier {
 
-    private val verifiedCache = HashSet<String>()
 
     /**
      * Verifies that `operation.operationId` matches the SHA-256 of the canonical unsigned bytes.
@@ -68,14 +67,8 @@ object OperationVerifier {
      * Full cryptographic and canonical verification of an operation envelope.
      */
     fun verify(operation: SignedOperation): Boolean {
-        val cacheKey = "${operation.operationId}:${operation.authorPublicKey}:${operation.signature}"
-        if (verifiedCache.contains(cacheKey)) {
-            return hasValidOperationId(operation)
-        }
         if (!hasValidOperationId(operation)) return false
         if (!hasValidSignature(operation)) return false
-        if (verifiedCache.size > 10_000) verifiedCache.clear()
-        verifiedCache.add(cacheKey)
         return true
     }
 
@@ -84,6 +77,7 @@ object OperationVerifier {
      */
     fun verifyInvitationGrant(grant: MembershipInvitationGrant): Boolean {
         return try {
+            if (grant.groupId.isBlank() || grant.invitationNonce.isBlank()) return false
             if (!isValidHexKey(grant.inviterPublicKey, 64)) return false
             if (!isValidHexKey(grant.adminSignature, 128)) return false
             val grantMsgBytes = OperationCanonicalizer.canonicalizeInvitationGrantMessage(

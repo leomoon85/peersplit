@@ -12,7 +12,6 @@ plugins {
 android {
     namespace = "com.peersplit.app"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.peersplit.app"
@@ -29,7 +28,7 @@ android {
             val keystorePropertiesFile = rootProject.file("keystore.properties")
             if (keystorePropertiesFile.exists()) {
                 val properties = Properties()
-                properties.load(FileInputStream(keystorePropertiesFile))
+                FileInputStream(keystorePropertiesFile).use { properties.load(it) }
                 storeFile = file(properties.getProperty("storeFile"))
                 storePassword = properties.getProperty("storePassword")
                 keyAlias = properties.getProperty("keyAlias")

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -88,7 +89,7 @@ class HomeViewModel : ViewModel() {
             otherCurrencyBalances = otherBalances.filter { Math.abs(it.value) > 0.001 },
             isOnline = isOnline
         )
-    }.stateIn(
+    }.flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = HomeUiState()
@@ -96,13 +97,25 @@ class HomeViewModel : ViewModel() {
 
     fun archiveGroup(groupId: String, isArchived: Boolean = true) {
         viewModelScope.launch {
-            repository.archiveGroup(groupId, isArchived)
+            try {
+                repository.archiveGroup(groupId, isArchived)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("HomeViewModel", "Failed to archive group $groupId: ${e.message}", e)
+            }
         }
     }
 
     fun deleteGroup(groupId: String) {
         viewModelScope.launch {
-            repository.deleteGroup(groupId)
+            try {
+                repository.deleteGroup(groupId)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("HomeViewModel", "Failed to delete group $groupId: ${e.message}", e)
+            }
         }
     }
 

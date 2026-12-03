@@ -44,9 +44,10 @@ class OutboxRetryWorker(
     }
 
     override suspend fun doWork(): Result {
+        var tempSyncManager: P2PSyncManager? = null
         return try {
             val database = AppDatabase.getInstance(applicationContext)
-            val syncManager = P2PSyncManager(applicationContext, database)
+            val syncManager = P2PSyncManager(applicationContext, database).also { tempSyncManager = it }
             syncManager.initialize()
             syncManager.flushOutboxOperations()
             syncManager.flushUnsyncedBlocks()
@@ -55,6 +56,8 @@ class OutboxRetryWorker(
         } catch (e: Exception) {
             Log.e(TAG, "Error in outbox retry worker: ${e.message}", e)
             if (runAttemptCount < 3) Result.retry() else Result.failure()
+        } finally {
+            tempSyncManager?.shutdown()
         }
     }
 }

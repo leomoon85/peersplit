@@ -256,7 +256,10 @@ object KeyManager {
         getOrCreateIdentity(context)
         val newEnc = prefs.getString(KEY_PRIV_ENC, null)
         val resolved = newEnc?.let { decryptWithKeystore(it) }
-            ?: prefs.getString(KEY_PRIV_HEX_LEGACY, null)!!
+            ?: prefs.getString(KEY_PRIV_HEX_LEGACY, null)
+            ?: throw IllegalStateException(
+                "Android Keystore could not decrypt your device private key. Please restore your identity from an encrypted backup."
+            )
         cachedPrivateKeyHex = resolved
         return resolved
     }
@@ -331,7 +334,6 @@ object KeyManager {
                 return true
             }
         }
-        prefs.edit().putString(KEY_PRIV_HEX_LEGACY, privHex).apply()
         return false
     }
 

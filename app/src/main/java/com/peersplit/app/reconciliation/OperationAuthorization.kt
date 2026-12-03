@@ -353,6 +353,19 @@ object OperationAuthorization {
             )
         }
 
+        // 3b. Target role binding: granted role must match the claimed MemberAdded role
+        val memberPayload = operation.payload as? OperationPayload.MemberAdded
+        if (memberPayload != null &&
+            grant.targetRole.isNotBlank() &&
+            !memberPayload.role.trim().equals(grant.targetRole.trim(), ignoreCase = true)
+        ) {
+            return AuthOutcome(
+                isAuthorized = false,
+                rejectionReason = RejectionReason.UNAUTHORIZED_ROLE_CHANGE,
+                detail = "Invitation grant targetRole (${grant.targetRole}) does not match requested role (${memberPayload.role})"
+            )
+        }
+
         // 4. Replay protection: nonce cannot be already consumed
         val nonce = grant.invitationNonce.trim().lowercase()
         if (nonce in consumedInvitationNonces) {

@@ -262,11 +262,12 @@ fun AddExpenseScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            coroutineScope.launch(Dispatchers.IO) {
+            coroutineScope.launch {
                 isOcrScanning = true
-                val parsed = ReceiptScannerUtil.scanReceipt(context, uri)
-                withContext(Dispatchers.Main) {
-                    isOcrScanning = false
+                try {
+                    val parsed = withContext(Dispatchers.IO) {
+                        ReceiptScannerUtil.scanReceipt(context, uri)
+                    }
                     if (parsed != null) {
                         if (description.isBlank() && parsed.suggestedTitle.isNotBlank()) {
                             description = parsed.suggestedTitle
@@ -278,6 +279,12 @@ fun AddExpenseScreen(
                     } else {
                         Toast.makeText(context, "Could not detect receipt totals. Please type manually.", Toast.LENGTH_SHORT).show()
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Toast.makeText(context, "Could not scan receipt image. Please type manually.", Toast.LENGTH_SHORT).show()
+                } finally {
+                    isOcrScanning = false
                 }
             }
         }

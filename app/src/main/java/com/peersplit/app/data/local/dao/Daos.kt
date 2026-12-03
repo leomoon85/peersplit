@@ -231,7 +231,11 @@ interface OutboxDao {
     @Query("SELECT COUNT(*) FROM relay_deliveries WHERE operationId = :operationId AND accepted = 1")
     suspend fun countAcceptedRelaysForOperationSync(operationId: String): Int
 
-    @Query("DELETE FROM relay_deliveries WHERE operationId IN (SELECT operationId FROM signed_operations WHERE groupId = :groupId)")
+    @Query(
+        "DELETE FROM relay_deliveries WHERE operationId IN (" +
+            "SELECT operationId FROM signed_operations WHERE groupId = :groupId " +
+            "UNION SELECT operationId FROM outbox_operations WHERE groupId = :groupId)"
+    )
     suspend fun deleteRelayDeliveriesForGroup(groupId: String)
 
     @Query("DELETE FROM outbox_operations WHERE groupId = :groupId")
@@ -258,7 +262,7 @@ interface GroupProtocolDao {
 
 @Dao
 interface GroupKeyDao {
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertKey(key: com.peersplit.app.data.local.entity.GroupKeyEntity)
 
     @Query("SELECT * FROM group_keys WHERE groupId = :groupId AND keyEpoch = :keyEpoch LIMIT 1")

@@ -34,10 +34,12 @@ object KeyExchangeUtil {
      * according to RFC 7748 Section 4.1: u = (1 + y) / (1 - y) mod (2^255 - 19).
      */
     fun ed25519PubToX25519Pub(ed25519PubBytes: ByteArray): ByteArray {
+        require(ed25519PubBytes.size == 32) { "Ed25519 public key must be 32 bytes" }
         val clean = ed25519PubBytes.copyOf(32)
         // Clear sign bit of x (highest bit of byte 31 in little-endian compressed Ed25519 point)
         clean[31] = (clean[31].toInt() and 0x7F).toByte()
         val y = BigInteger(1, clean.reversedArray())
+        require(y < P && y != BigInteger.ONE) { "Invalid or identity Ed25519 public key point" }
         val num = BigInteger.ONE.add(y).mod(P)
         val den = BigInteger.ONE.subtract(y).mod(P)
         val u = num.multiply(den.modInverse(P)).mod(P)
@@ -63,6 +65,12 @@ object KeyExchangeUtil {
         agreement.init(X25519PrivateKeyParameters(xPriv, 0))
         val shared = ByteArray(32)
         agreement.calculateAgreement(X25519PublicKeyParameters(xPub, 0), shared, 0)
+        // RFC 7748 Section 6.1: reject all-zero shared secret from low-order points
+        var nonZero = 0
+        for (b in shared) {
+            nonZero = nonZero or (b.toInt() and 0xFF)
+        }
+        require(nonZero != 0) { "Rejected low-order X25519 peer public key (all-zero shared secret)" }
         return HashUtil.sha256(shared)
     }
 

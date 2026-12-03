@@ -182,18 +182,20 @@ fun BlockExplorerCard(item: BlockAuditItem) {
                     }
                 }
 
+                val isBlockValid = item.hasValidHash && item.hasValidSignature && item.isPrevHashLinked
+                val statusTint = if (isBlockValid) BalancePositive else BalanceNegative
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        Icons.Default.Verified,
-                        contentDescription = "Signature verified",
-                        tint = BalancePositive,
+                        if (isBlockValid) Icons.Default.Verified else Icons.Default.Warning,
+                        contentDescription = if (isBlockValid) "Signature verified" else "Integrity check failed",
+                        tint = statusTint,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        "Ed25519",
+                        if (isBlockValid) "Ed25519" else "Invalid",
                         style = MaterialTheme.typography.labelSmall,
-                        color = BalancePositive
+                        color = statusTint
                     )
                 }
             }

@@ -106,16 +106,21 @@ object ReceiptScannerUtil {
                                 !line.lowercase().contains("cashier")
                     } ?: "Receipt Expense"
 
-                    cont.resume(
-                        ParsedReceipt(
-                            suggestedTitle = candidateVendor,
-                            suggestedAmount = bestAmount,
-                            fullText = fullText
+                    if (cont.isActive) {
+                        cont.resume(
+                            ParsedReceipt(
+                                suggestedTitle = candidateVendor,
+                                suggestedAmount = bestAmount,
+                                fullText = fullText
+                            )
                         )
-                    )
+                    }
                 }
                 .addOnFailureListener {
-                    cont.resume(null)
+                    if (cont.isActive) cont.resume(null)
+                }
+                .addOnCanceledListener {
+                    if (cont.isActive) cont.resume(null)
                 }
         }
 }

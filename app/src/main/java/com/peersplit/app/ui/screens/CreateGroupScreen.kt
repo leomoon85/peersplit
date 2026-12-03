@@ -480,7 +480,7 @@ fun CreateGroupScreen(
                             isSecret,
                             if (isSecret && secretPin.isNotBlank()) secretPin else null,
                             isPersonalSolo,
-                            finalFriends
+                            if (isPersonalSolo) emptyList() else finalFriends
                         )
                     }
                 },

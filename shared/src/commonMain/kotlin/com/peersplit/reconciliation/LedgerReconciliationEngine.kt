@@ -111,17 +111,15 @@ object DefaultLedgerReconciliationEngine : LedgerReconciliationEngine {
         )
         allEverKnownMembers.add(normCreator)
 
-        val opsById = operations.associateBy { it.operationId }
+        val opsById = validEnvelopeOps
 
         // Pre-pass for Concurrent Void Precedence over Edit on the same (expenseId, expectedRevisionId)
-        val voidOperationsByTargetRevision = mutableMapOf<Pair<String, String>, SignedOperation>()
+        val voidOperationsByTargetRevision = mutableMapOf<Pair<String, String>, MutableList<SignedOperation>>()
         for (op in topologicallyOrdered) {
             val p = op.payload
             if (p is OperationPayload.ExpenseVoided) {
                 val key = p.expenseId to p.expectedRevisionId
-                if (key !in voidOperationsByTargetRevision) {
-                    voidOperationsByTargetRevision[key] = op
-                }
+                voidOperationsByTargetRevision.getOrPut(key) { mutableListOf() }.add(op)
             }
         }
 
@@ -326,6 +324,20 @@ object DefaultLedgerReconciliationEngine : LedgerReconciliationEngine {
                         )
                         if (authOutcome.isAuthorized) {
                             val concurrentVoid = voidOperationsByTargetRevision[p.expenseId to p.expectedRevisionId]
+                                ?.firstOrNull { voidOp ->
+                                    voidOp.operationId != op.operationId &&
+                                        voidOp.parents.all { it in pass1AcceptedOpIds } &&
+                                        OperationAuthorization.evaluate(
+                                            operation = voidOp,
+                                            trustedGenesis = normalizedGenesis,
+                                            activeMembers = pass1ActiveMembers,
+                                            removedMembers = pass1RemovedMembers,
+                                            acceptedRemovalsByTarget = preAuthorizedRemovalsByTarget,
+                                            acceptedReadmitsByTarget = preAuthorizedReadmitsByTarget,
+                                            ancestorsOf = causalResult.ancestorsOf,
+                                            parentTimestampProvider = { opsById[it]?.createdAtMillis }
+                                        ).isAuthorized
+                                }
                             val outcome = OperationConflictResolver.applyExpenseUpdated(
                                 op = op,
                                 payload = p,
@@ -617,7 +629,7 @@ object DefaultLedgerReconciliationEngine : LedgerReconciliationEngine {
                 is OperationPayload.ExpenseUpdated -> {
                     // Check if a valid authorized concurrent ExpenseVoided targets the same (expenseId, expectedRevisionId)
                     val concurrentVoid = voidOperationsByTargetRevision[payload.expenseId to payload.expectedRevisionId]
-                        ?.takeIf { voidOp ->
+                        ?.firstOrNull { voidOp ->
                             voidOp.operationId != op.operationId &&
                                 voidOp.parents.all { it in acceptedOpIds } &&
                                 OperationAuthorization.evaluate(
@@ -626,6 +638,7 @@ object DefaultLedgerReconciliationEngine : LedgerReconciliationEngine {
                                     activeMembers = activeMembers,
                                     removedMembers = removedMembers,
                                     acceptedRemovalsByTarget = preAuthorizedRemovalsByTarget,
+                                    acceptedReadmitsByTarget = preAuthorizedReadmitsByTarget,
                                     ancestorsOf = causalResult.ancestorsOf,
                                     parentTimestampProvider = { opsById[it]?.createdAtMillis }
                                 ).isAuthorized

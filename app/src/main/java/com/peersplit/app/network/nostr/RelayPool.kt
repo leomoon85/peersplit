@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -32,8 +33,10 @@ class RelayPool(
         )
     }
 
+    private val sharedHttpClient by lazy { NostrClient.defaultClient() }
     private val clients = Collections.synchronizedList(mutableListOf<NostrClient>())
-    private val scope = CoroutineScope(Dispatchers.IO + Job())
+    private val collectorJobs = Collections.synchronizedList(mutableListOf<Job>())
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Bounded LRU set of seen event IDs across all relays
     private val seenEventIds: MutableSet<String> = Collections.synchronizedSet(
@@ -47,11 +50,14 @@ class RelayPool(
     )
     private val subscribedGroups = Collections.synchronizedSet(mutableSetOf<String>())
 
-    private val _incomingEvents = MutableSharedFlow<NostrEvent>(replay = 0, extraBufferCapacity = 128)
+    private val _incomingEvents = MutableSharedFlow<NostrEvent>(replay = 0, extraBufferCapacity = 256)
     val incomingEvents: SharedFlow<NostrEvent> = _incomingEvents.asSharedFlow()
 
-    private val _ackedEventIds = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 128)
+    private val _ackedEventIds = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 256)
     val ackedEventIds: SharedFlow<String> = _ackedEventIds.asSharedFlow()
+
+    private val _relayAcks = MutableSharedFlow<Pair<String, String>>(replay = 0, extraBufferCapacity = 256)
+    val relayAcks: SharedFlow<Pair<String, String>> = _relayAcks.asSharedFlow()
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -65,19 +71,22 @@ class RelayPool(
                 return
             }
 
+            val existingGroups = synchronized(subscribedGroups) { subscribedGroups.toList() }
+
             relayUrls.forEach { url ->
-                val client = NostrClient(url)
+                val client = NostrClient(url, sharedHttpClient)
                 clients.add(client)
+                existingGroups.forEach { groupId -> client.subscribeGroup(groupId) }
                 client.connect()
 
-                scope.launch {
+                collectorJobs.add(scope.launch {
                     client.isConnectedFlow.collect {
                         val anyConnected = synchronized(clients) { clients.any { it.isConnected() } }
                         _isConnected.value = anyConnected
                     }
-                }
+                })
 
-                scope.launch {
+                collectorJobs.add(scope.launch {
                     client.eventsFlow.collect { event ->
                         // Deduplicate across relays using bounded LRU set
                         if (seenEventIds.add(event.id)) {
@@ -85,13 +94,14 @@ class RelayPool(
                             _incomingEvents.emit(event)
                         }
                     }
-                }
+                })
 
-                scope.launch {
+                collectorJobs.add(scope.launch {
                     client.acksFlow.collect { eventId ->
                         _ackedEventIds.emit(eventId)
+                        _relayAcks.emit(url to eventId)
                     }
-                }
+                })
             }
         }
     }
@@ -122,11 +132,19 @@ class RelayPool(
     }
 
     fun disconnectAll() {
+        val jobsSnapshot = synchronized(collectorJobs) {
+            val list = collectorJobs.toList()
+            collectorJobs.clear()
+            list
+        }
+        jobsSnapshot.forEach { it.cancel() }
+
         val snapshot = synchronized(clients) {
             val list = clients.toList()
             clients.clear()
             list
         }
         snapshot.forEach { it.disconnect() }
+        _isConnected.value = false
     }
 }

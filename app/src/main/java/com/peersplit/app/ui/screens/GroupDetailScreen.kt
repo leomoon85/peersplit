@@ -36,6 +36,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -869,8 +870,9 @@ fun GroupDetailScreen(
                             Image(
                                 bitmap = qrBitmap.asImageBitmap(),
                                 contentDescription = "Scan to Join Group",
+                                filterQuality = FilterQuality.None,
                                 modifier = Modifier
-                                    .size(200.dp)
+                                    .size(220.dp)
                                     .padding(8.dp)
                             )
                         }
@@ -2057,7 +2059,7 @@ fun AnalyticsTab(
             .mapIndexed { index, (pubkey, amount) ->
                 val memberName = memberMap[pubkey]?.displayName ?: "Member (${pubkey.take(4)})"
                 val color = memberColors[index % memberColors.size]
-                Triple(memberName, amount, color)
+                pubkey to Triple(memberName, amount, color)
             }
     }
 
@@ -2179,7 +2181,8 @@ fun AnalyticsTab(
                                     startAngle += sweep
                                 }
                             } else {
-                                memberBreakdown.forEach { (_, memberAmount, color) ->
+                                memberBreakdown.forEach { (_, triple) ->
+                                    val (_, memberAmount, color) = triple
                                     val sweep = (if (totalSpend > 0) ((memberAmount / totalSpend) * 360f).toFloat() else 0f) * animMultiplier
                                     drawArc(
                                         color = color,
@@ -2263,7 +2266,8 @@ fun AnalyticsTab(
                 }
             }
         } else {
-            items(memberBreakdown, key = { "mem_${it.first}" }) { (memberName, memberAmount, color) ->
+            items(memberBreakdown, key = { "mem_${it.first}" }) { (_, triple) ->
+                val (memberName, memberAmount, color) = triple
                 val percentage = if (totalSpend > 0) (memberAmount / totalSpend) * 100 else 0.0
                 Card(
                     modifier = Modifier.fillMaxWidth(),

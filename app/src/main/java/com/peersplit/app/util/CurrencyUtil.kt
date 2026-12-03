@@ -23,13 +23,16 @@ object CurrencyUtil {
         }
 
         // Custom, robust Indian number grouping (last 3 digits, then groups of 2)
-        val formattedStandard = String.format(Locale.US, "%.2f", amount)
+        val isNegative = amount < 0.0
+        val absAmount = kotlin.math.abs(amount)
+        val formattedStandard = String.format(Locale.US, "%.2f", absAmount)
         val parts = formattedStandard.split('.')
         val integerPart = parts[0]
         val decimalPart = if (parts.size > 1) parts[1] else "00"
+        val signPrefix = if (isNegative && formattedStandard != "0.00") "-" else ""
 
         if (integerPart.length <= 3) {
-            return "$integerPart.$decimalPart"
+            return "$signPrefix$integerPart.$decimalPart"
         }
 
         val lastThree = integerPart.takeLast(3)
@@ -45,7 +48,7 @@ object CurrencyUtil {
             }
         }
         val groupedRemaining = sb.reverse().toString()
-        return "$groupedRemaining,$lastThree.$decimalPart"
+        return "$signPrefix$groupedRemaining,$lastThree.$decimalPart"
     }
 
     /**

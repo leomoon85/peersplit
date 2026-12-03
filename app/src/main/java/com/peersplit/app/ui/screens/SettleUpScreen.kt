@@ -627,7 +627,8 @@ fun SettleUpScreen(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                ShareUtil.copySensitive(context, payeeUpiId, "UPI ID copied!")
+                                ShareUtil.copySensitive(context, "Payee UPI ID", payeeUpiId)
+                                Toast.makeText(context, "UPI ID copied!", Toast.LENGTH_SHORT).show()
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             shape = RoundedCornerShape(8.dp)

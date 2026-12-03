@@ -74,8 +74,8 @@ object ReconciliationProjector {
                         groupId = groupId,
                         pubkey = pubkey,
                         displayName = displayName,
-                        upiId = existing?.upiId,
-                        phone = existing?.phone
+                        upiId = info.upiId?.takeIf { it.isNotBlank() } ?: existing?.upiId,
+                        phone = info.phone?.takeIf { it.isNotBlank() } ?: existing?.phone
                     )
                 )
             }
@@ -93,8 +93,8 @@ object ReconciliationProjector {
             if (!forceRebuild && existingMeta != null && existingMeta.latestStateDigest == result.stateDigest && existingMeta.maxLogicalClock == result.maxLogicalClock) {
                 val existingExpensesCount = database.projectionDao().getExpenseProjectionsForGroupSync(groupId).size
                 val existingBalancesCount = database.projectionDao().getBalanceProjectionsForGroupSync(groupId).size
-                val projectionsComplete = existingExpensesCount >= result.effectiveExpenses.size &&
-                    existingBalancesCount >= result.memberBalancesMinor.size
+                val projectionsComplete = existingExpensesCount == result.effectiveExpenses.size &&
+                    existingBalancesCount == result.memberBalancesMinor.size
                 if (projectionsComplete) {
                     return@withTransaction true
                 }

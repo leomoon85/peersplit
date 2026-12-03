@@ -312,7 +312,8 @@ class ExpenseRepository(
             database.blockDao().getAllBlocksFlow(),
             database.projectionDao().getAllBalanceProjectionsFlow(),
             database.projectionDao().getAllExpenseProjectionsFlow(),
-            database.outboxDao().getAllOutstandingOutboxFlow()
+            database.outboxDao().getAllOutstandingOutboxFlow(),
+            database.signedOperationDao().getAllOperationsFlow()
         ) { array: Array<Any?> ->
             @Suppress("UNCHECKED_CAST")
             val groupEntities = array[0] as List<GroupEntity>
@@ -326,6 +327,8 @@ class ExpenseRepository(
             val allExpenseProjections = array[4] as List<ExpenseProjectionEntity>
             @Suppress("UNCHECKED_CAST")
             val allPendingOutbox = array[5] as List<OutboxOperationEntity>
+            @Suppress("UNCHECKED_CAST")
+            val allOperations = array[6] as List<SignedOperationEntity>
 
             val identity = KeyManager.getOrCreateIdentity(context)
             val membersByGroup = allMembers.groupBy { it.groupId }
@@ -333,6 +336,7 @@ class ExpenseRepository(
             val balancesByGroup = allBalanceProjections.groupBy { it.groupId }
             val expensesByGroup = allExpenseProjections.groupBy { it.groupId }
             val outboxByGroup = allPendingOutbox.groupBy { it.groupId }
+            val opsByGroup = allOperations.groupBy { it.groupId }
 
             groupEntities.map { entity ->
                 val rawMembers = membersByGroup[entity.id].orEmpty()
@@ -340,6 +344,7 @@ class ExpenseRepository(
                 val rawBalances = balancesByGroup[entity.id].orEmpty()
                 val rawExpenses = expensesByGroup[entity.id].orEmpty()
                 val outstanding = outboxByGroup[entity.id].orEmpty()
+                val rawOps = opsByGroup[entity.id].orEmpty()
                 val failedCount = outstanding.count { it.status == OutboxOperationEntity.STATUS_FAILED_PERMANENT }
                 val pendingCount = outstanding.size - failedCount
                 val detail = computeGroupDetail(
@@ -348,7 +353,8 @@ class ExpenseRepository(
                     blockEntities = rawBlocks,
                     identity = identity,
                     balProjections = rawBalances,
-                    expProjections = rawExpenses
+                    expProjections = rawExpenses,
+                    operationEntities = rawOps
                 )
                 detail.group.copy(pendingSyncCount = pendingCount, failedSyncCount = failedCount)
             }
@@ -825,9 +831,8 @@ class ExpenseRepository(
             Pair(op, outboxOp)
         }
 
-        // Broadcast to P2P relay network
+        // Broadcast to P2P relay network (V2 signed operation only)
         syncManager.monitorGroup(groupId)
-        syncManager.broadcastBlock(genesisBlock, groupKeyBase64)
         syncManager.transmitOutboxOperation(genesisOutboxOp)
         syncManager.reconcileV2Group(groupId)
 
@@ -922,7 +927,6 @@ class ExpenseRepository(
             Pair(block, outboxOp)
         } ?: return
 
-        syncManager.broadcastBlock(joinBlock, groupEntity.groupKeyBase64)
         syncManager.transmitOutboxOperation(memberOutboxOp)
         syncManager.reconcileV2Group(groupId)
     }
@@ -965,16 +969,15 @@ class ExpenseRepository(
         val priorKeyBase64 = com.peersplit.app.crypto.KeyRotationManager.getKeyForEpoch(database, groupId, priorEpoch)
             ?: groupEntity.groupKeyBase64
 
-        val groupMutex = getGroupMutex(groupId)
-        val (signedOp, outboxOp, keyOutboxList) = groupMutex.withLock {
+        val (signedOp, outboxOp, keyOutboxList) = syncManager.withLedgerLock {
             val latestKey = database.groupKeyDao().getLatestKey(groupId)
             val nextEpoch = (latestKey?.keyEpoch ?: priorEpoch) + 1
             val newKeyBytes = com.peersplit.app.crypto.EncryptionUtil.generateGroupKey()
             val newKeyBase64 = com.peersplit.app.crypto.EncryptionUtil.keyToBase64(newKeyBytes)
 
             val remainingMembers = database.memberDao().getMembersForGroupSync(groupId)
+                .filter { !it.pubkey.equals(memberPubkey, ignoreCase = true) && !isGhostPubkey(groupId, it.pubkey, it.displayName) }
                 .map { it.pubkey }
-                .filter { !it.equals(memberPubkey, ignoreCase = true) }
 
             val rotatedKeyEntity = com.peersplit.app.data.local.entity.GroupKeyEntity(
                 groupId = groupId,
@@ -1029,6 +1032,7 @@ class ExpenseRepository(
                     val envelopeJson = json.encodeToString(com.peersplit.app.crypto.KeyDistributionEnvelope.serializer(), envelope)
 
                     val keyEventTags = listOf(
+                        listOf("t", "peersplit_$groupId"),
                         listOf("t", "peersplit_key"),
                         listOf("g", groupId),
                         listOf("p", recipientPubkey.lowercase()),
@@ -1046,7 +1050,7 @@ class ExpenseRepository(
                     val eventJson = json.encodeToString(NostrEvent.serializer(), keyEvent)
                     keyOutboxItems.add(
                         OutboxOperationEntity(
-                            operationId = "key:${groupId}:${nextEpoch}:${recipientPubkey.take(8)}",
+                            operationId = "key:${groupId}:${nextEpoch}:${recipientPubkey.lowercase()}",
                             groupId = groupId,
                             nostrEventId = keyEvent.id,
                             signedEventJson = eventJson,
@@ -1230,12 +1234,11 @@ class ExpenseRepository(
             Pair(block, outboxOp)
         } ?: error("Group or ledger is no longer available")
 
-        syncManager.broadcastBlock(expenseBlock, groupEntity.groupKeyBase64)
-        syncManager.transmitOutboxOperation(expenseOutboxOp)
         syncManager.reconcileV2Group(groupId)
         check(database.signedOperationDao().getOperationByIdSync(expenseOutboxOp.operationId)?.status == SignedOperationEntity.STATUS_ACCEPTED) {
             "The ledger did not accept this change. Review current group membership and expense revisions before retrying."
         }
+        syncManager.transmitOutboxOperation(expenseOutboxOp)
     }
 
     /**
@@ -1356,13 +1359,11 @@ class ExpenseRepository(
             Triple(vBlock, expBlock, outboxOp)
         } ?: error("Group or ledger is no longer available")
 
-        syncManager.broadcastBlock(voidBlock, groupEntity.groupKeyBase64)
-        syncManager.broadcastBlock(newExpenseBlock, groupEntity.groupKeyBase64)
-        syncManager.transmitOutboxOperation(updateOutboxOp)
         syncManager.reconcileV2Group(groupId)
         check(database.signedOperationDao().getOperationByIdSync(updateOutboxOp.operationId)?.status == SignedOperationEntity.STATUS_ACCEPTED) {
             "The ledger did not accept this change. Review current group membership and expense revisions before retrying."
         }
+        syncManager.transmitOutboxOperation(updateOutboxOp)
     }
 
     /**
@@ -1424,12 +1425,11 @@ class ExpenseRepository(
             Pair(block, outboxOp)
         } ?: error("Group or ledger is no longer available")
 
-        syncManager.broadcastBlock(voidBlock, groupEntity.groupKeyBase64)
-        syncManager.transmitOutboxOperation(voidOutboxOp)
         syncManager.reconcileV2Group(groupId)
         check(database.signedOperationDao().getOperationByIdSync(voidOutboxOp.operationId)?.status == SignedOperationEntity.STATUS_ACCEPTED) {
             "The ledger did not accept this change. Review current group membership and expense revisions before retrying."
         }
+        syncManager.transmitOutboxOperation(voidOutboxOp)
     }
 
     /**
@@ -1494,12 +1494,11 @@ class ExpenseRepository(
             Pair(block, outboxOp)
         } ?: error("Group or ledger is no longer available")
 
-        syncManager.broadcastBlock(settlementBlock, groupEntity.groupKeyBase64)
-        syncManager.transmitOutboxOperation(settlementOutboxOp)
         syncManager.reconcileV2Group(groupId)
         check(database.signedOperationDao().getOperationByIdSync(settlementOutboxOp.operationId)?.status == SignedOperationEntity.STATUS_ACCEPTED) {
             "The ledger did not accept this change. Review current group membership and expense revisions before retrying."
         }
+        syncManager.transmitOutboxOperation(settlementOutboxOp)
     }
 
     private fun encodeInviteUri(inviteData: GroupInviteData): String {
@@ -1704,13 +1703,29 @@ class ExpenseRepository(
         val minimalOpsJson = minimalOps.map {
             json.encodeToString(SignedOperation.serializer(), it)
         }
-        return encodeInviteUri(
+        val hasV2Root = minimalOps.any {
+            it.payload is OperationPayload.GenesisCreated || it.payload is OperationPayload.LegacyV1Checkpoint
+        }
+        val minimalUri = encodeInviteUri(
             fullInvite.copy(
-                genesisBlockJson = genesisJson,
+                genesisBlockJson = if (hasV2Root) null else genesisJson,
                 blocksJson = emptyList(),
                 operationsJson = minimalOpsJson
             )
         )
+        if (minimalUri.length <= 2500) {
+            return minimalUri
+        }
+
+        // Last-resort QR-safe fallback: credentials + genesis + invitation grant only (remaining ledger syncs via relays)
+        val credentialsOnlyUri = encodeInviteUri(
+            fullInvite.copy(
+                genesisBlockJson = genesisJson,
+                blocksJson = emptyList(),
+                operationsJson = emptyList()
+            )
+        )
+        return if (credentialsOnlyUri.length <= 2500) credentialsOnlyUri else minimalUri
     }
 
     /**
@@ -1881,10 +1896,10 @@ class ExpenseRepository(
                         val byPhone = if (com.peersplit.app.util.PhoneNumbers.canMatch(normMyPhone)) {
                             unclaimedGhosts.firstOrNull { KeyManager.normalizePhone(it.phone) == normMyPhone }
                         } else null
-                        // 2. Match by displayName
+                        // 2. Match by displayName (never blindly claim an unrelated ghost)
                         byPhone ?: unclaimedGhosts.firstOrNull {
                             it.displayName.trim().equals(identity.displayName.trim(), ignoreCase = true)
-                        } ?: unclaimedGhosts.firstOrNull()
+                        }
                     }
                 }
 
@@ -2002,17 +2017,13 @@ class ExpenseRepository(
                 Pair(joinBlock, joinV2Operation)
             }
 
-            // Start monitoring Nostr relays for the group's ledger blocks
+            // Start monitoring Nostr relays for the group's V2 operations
             syncManager.monitorGroup(inviteData.groupId)
-
-            if (mintedJoinBlock != null) {
-                syncManager.broadcastBlock(mintedJoinBlock, inviteData.groupKeyBase64)
-            }
 
             if (joinV2Operation != null) {
                 syncManager.transmitOutboxOperation(joinV2Operation)
-                syncManager.reconcileV2Group(inviteData.groupId)
             }
+            syncManager.reconcileV2Group(inviteData.groupId, forceRebuild = true)
 
             // Trigger full chain sync with peers
             syncManager.syncGroupNow(inviteData.groupId)

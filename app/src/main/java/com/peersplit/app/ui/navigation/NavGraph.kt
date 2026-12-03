@@ -303,7 +303,7 @@ fun NavGraph(
 
             val settlementSaved by groupViewModel.settlementSaved.collectAsState()
             LaunchedEffect(settlementSaved) {
-                if (settlementSaved) {
+                if (settlementSaved && navController.currentBackStackEntry?.id == backStackEntry.id) {
                     groupViewModel.consumeSettlementSaved()
                     com.peersplit.app.util.RewardsEngine.recordAction(context, xpEarned = 100, isSettlement = true)
                     Toast.makeText(context, "Payment recorded locally; sync queued", Toast.LENGTH_LONG).show()

@@ -178,33 +178,60 @@ object ImportUtil {
         parser.setInput(inputStream, "UTF-8")
 
         var eventType = parser.eventType
+        var inSi = false
         var inText = false
         val currentText = StringBuilder()
 
         while (eventType != XmlPullParser.END_DOCUMENT) {
             when (eventType) {
                 XmlPullParser.START_TAG -> {
-                    if (parser.name.equals("t", ignoreCase = true)) {
-                        inText = true
-                        currentText.clear()
+                    when (parser.name.lowercase()) {
+                        "si" -> {
+                            inSi = true
+                            currentText.clear()
+                        }
+                        "t" -> if (inSi) inText = true
                     }
                 }
                 XmlPullParser.TEXT -> {
-                    if (inText) {
+                    if (inSi && inText) {
+                        require(currentText.length + parser.text.length <= 65536) { "Spreadsheet text is too large" }
                         currentText.append(parser.text)
                     }
                 }
                 XmlPullParser.END_TAG -> {
-                    if (parser.name.equals("t", ignoreCase = true)) {
-                        require(strings.size < 100000 && currentText.length <= 65536) { "Spreadsheet text is too large" }
-                        strings.add(currentText.toString())
-                        inText = false
+                    when (parser.name.lowercase()) {
+                        "t" -> inText = false
+                        "si" -> {
+                            require(strings.size < 100000) { "Spreadsheet text is too large" }
+                            strings.add(currentText.toString())
+                            inSi = false
+                            inText = false
+                        }
                     }
                 }
             }
             eventType = parser.next()
         }
         return strings
+    }
+
+    private fun parseColumnIndex(cellRef: String?): Int? {
+        if (cellRef.isNullOrBlank()) return null
+        var col = 0
+        var hasLetters = false
+        for (ch in cellRef) {
+            if (ch in 'A'..'Z') {
+                col = col * 26 + (ch - 'A' + 1)
+                hasLetters = true
+            } else if (ch in 'a'..'z') {
+                col = col * 26 + (ch - 'a' + 1)
+                hasLetters = true
+            } else {
+                break
+            }
+        }
+        return if (hasLetters) col - 1 else null
     }
 
     private fun extractSheetRows(inputStream: InputStream, sharedStrings: List<String>): List<List<String>> {
@@ -216,7 +243,9 @@ object ImportUtil {
         var eventType = parser.eventType
         var currentRow = mutableListOf<String>()
         var cellType: String? = null
+        var cellColIndex: Int? = null
         var inVal = false
+        var hasCellValue = false
         val cellVal = StringBuilder()
 
         while (eventType != XmlPullParser.END_DOCUMENT) {
@@ -228,31 +257,57 @@ object ImportUtil {
                         }
                         "c" -> {
                             cellType = parser.getAttributeValue(null, "t")
+                            cellColIndex = parseColumnIndex(parser.getAttributeValue(null, "r"))
                             cellVal.clear()
+                            hasCellValue = false
+                            inVal = false
                         }
                         "v" -> {
                             inVal = true
+                            hasCellValue = true
+                        }
+                        "t" -> {
+                            if (cellType == "inlineStr") {
+                                inVal = true
+                                hasCellValue = true
+                            }
                         }
                     }
                 }
                 XmlPullParser.TEXT -> {
                     if (inVal) {
+                        require(cellVal.length + parser.text.length <= 65536) { "Spreadsheet cell is too large" }
                         cellVal.append(parser.text)
                     }
                 }
                 XmlPullParser.END_TAG -> {
                     when (parser.name.lowercase()) {
-                        "v" -> {
+                        "v", "t" -> {
                             inVal = false
-                            val raw = cellVal.toString().trim()
-                            val value = if (cellType == "s") {
-                                val idx = raw.toIntOrNull()
-                                if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else raw
+                        }
+                        "c" -> {
+                            inVal = false
+                            val value = if (hasCellValue) {
+                                val raw = cellVal.toString().trim()
+                                if (cellType == "s") {
+                                    val idx = raw.toIntOrNull()
+                                    if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else raw
+                                } else {
+                                    raw
+                                }
                             } else {
-                                raw
+                                ""
                             }
-                            require(currentRow.size < 256 && value.length <= 65536) { "Spreadsheet row is too large" }
-                            currentRow.add(value)
+                            val targetIdx = cellColIndex ?: currentRow.size
+                            require(targetIdx < 256 && value.length <= 65536) { "Spreadsheet row is too large" }
+                            while (currentRow.size < targetIdx) {
+                                currentRow.add("")
+                            }
+                            if (targetIdx == currentRow.size) {
+                                currentRow.add(value)
+                            } else {
+                                currentRow[targetIdx] = value
+                            }
                         }
                         "row" -> {
                             if (currentRow.any { it.isNotBlank() }) {

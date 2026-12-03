@@ -478,7 +478,7 @@ fun HomeScreen(
                                 isManualSyncing = true
                                 coroutineScope.launch {
                                     try {
-                                        com.peersplit.app.PeerSplitApp.instance.syncManager.syncAllGroupsNow()
+                                        com.peersplit.app.PeerSplitApp.instance.syncManager.syncAllGroupsNow(broadcastChains = true)
                                         Toast.makeText(context, "Sync requested. Updates will be delivered when connected.", Toast.LENGTH_SHORT).show()
                                     } catch (e: Exception) {
                                         Toast.makeText(context, "Could not request sync. Try again.", Toast.LENGTH_SHORT).show()

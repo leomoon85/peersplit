@@ -59,7 +59,7 @@ fun JoinGroupScreen(
     }
 
     val preview = previewState.value
-    var selectedGhostPubkey by rememberSaveable(inviteCode) { mutableStateOf<String?>("NONE") }
+    var selectedGhostPubkey by rememberSaveable(inviteCode) { mutableStateOf<String?>(null) }
 
     // Prefill from a tapped peersplit:// link (also when this screen is already open)
     val pending by PendingInvite.code.collectAsState()
@@ -138,7 +138,10 @@ fun JoinGroupScreen(
                 OutlinedButton(
                     onClick = {
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                        val clip = clipboard.primaryClip
+                        val text = if (clip != null && clip.itemCount > 0) {
+                            clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                        } else null
                         if (!text.isNullOrBlank()) {
                             inviteCode = Regex("peersplit://\\S+").find(text)?.value ?: text
                         } else {

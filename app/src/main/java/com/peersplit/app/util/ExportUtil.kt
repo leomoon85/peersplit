@@ -9,7 +9,8 @@ import java.util.Locale
 
 object ExportUtil {
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+    private val dateFormat: SimpleDateFormat
+        get() = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
     private fun sanitizeCsvField(input: String): String {
         val escaped = input.replace("\"", "\"\"")
