@@ -21,4 +21,5 @@ build/
 *.jks
 *.keystore
 keystore.properties
+upload_certificate.pem
 *.zip
